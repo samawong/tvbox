@@ -3709,6 +3709,7 @@ def _v5_app_values(identity):
 
 # 取流签名已完全内置（_hgthl_sign），不再依赖 192.168.100.128:8912 的 Node 服务
 _APP_CONTENT_TYPE = {}
+_APP_VIDS_CACHE = {}
 _APP_FEED_URL = ("https://api5-normal-sinfonlinea.fqnovel.com"
                  "/reading/distribution/book_pack_fields/inner_feed_detail/v1")
 _APP_ALBUM_URL = "https://api5-normal-sinfonlinea.fqnovel.com/novel/player/album_detail/v1/"
@@ -4329,8 +4330,62 @@ def _app_unsigned_headers():
     }
 
 
-def _app_feed_album_id(series_id):
-    """App feed 聚合接口（无签名）：series_id -> album_id。"""
+_APP_ALBUM_META_CACHE = {}
+
+
+def _app_album_meta_batch(series_ids):
+    """App feed 批量版：一次请求拿多个 series 的 {album_id, count, order}。
+
+    分季快路径用它做组校验，免去逐季拉网页详情判归属的开销；结果写 600s 进程缓存。
+    """
+    ids = []
+    for x in series_ids or []:
+        s = str(x)
+        if s.isdigit() and s not in ids:
+            ids.append(s)
+    out = {}
+    todo = []
+    now = time.time()
+    for s in ids:
+        hit = _APP_ALBUM_META_CACHE.get(s)
+        if hit and now - hit[0] < 600.0:
+            out[s] = dict(hit[1])
+        else:
+            todo.append(s)
+    for i in range(0, len(todo), 20):
+        chunk = todo[i:i + 20]
+        try:
+            body = gzip.compress(json.dumps({
+                "book_pack_channel": "inner_feed_detail",
+                "req_fields": ["album_id", "album_serial_count", "series_in_album_order",
+                               "real_album_serial_count"],
+                "req_ids": [int(s) for s in chunk],
+            }, separators=(",", ":")).encode("utf-8"))
+            resp = requests.post(_APP_FEED_URL + "?" + _app_query(),
+                                 headers=_app_unsigned_headers(), data=body, timeout=8)
+            data = resp.json().get("data") or {}
+            for k, v in (data.items() if isinstance(data, dict) else []):
+                if not isinstance(v, dict):
+                    continue
+                ai = v.get("album_info") or {}
+                m = {"album_id": str(ai.get("album_id") or ""),
+                     "count": int(ai.get("real_album_serial_count")
+                                  or ai.get("album_serial_count") or 0),
+                     "order": int(ai.get("series_in_album_order") or 0)}
+                out[str(k)] = m
+                if m.get("album_id"):
+                    _APP_ALBUM_META_CACHE[str(k)] = (now, dict(m))
+        except Exception:
+            pass
+    return out
+
+
+def _app_album_meta(series_id):
+    """App feed：取专辑总季数与当前季序号，用来兜底网页分季发现（进程缓存 600s）。"""
+    key = str(series_id)
+    hit = _APP_ALBUM_META_CACHE.get(key)
+    if hit and time.time() - hit[0] < 600.0:
+        return dict(hit[1])
     try:
         body = gzip.compress(json.dumps({
             "book_pack_channel": "inner_feed_detail",
@@ -4339,11 +4394,22 @@ def _app_feed_album_id(series_id):
             "req_ids": [int(series_id)],
         }, separators=(",", ":")).encode("utf-8"))
         resp = requests.post(_APP_FEED_URL + "?" + _app_query(),
-                             headers=_app_unsigned_headers(), data=body, timeout=15)
+                             headers=_app_unsigned_headers(), data=body, timeout=12)
         entry = (resp.json().get("data") or {}).get(str(series_id)) or {}
-        return str((entry.get("album_info") or {}).get("album_id") or "")
+        ai = entry.get("album_info") or {}
+        meta = {"album_id": str(ai.get("album_id") or ""),
+                "count": int(ai.get("real_album_serial_count") or ai.get("album_serial_count") or 0),
+                "order": int(ai.get("series_in_album_order") or 0)}
+        if meta.get("album_id"):
+            _APP_ALBUM_META_CACHE[key] = (time.time(), dict(meta))
+        return meta
     except Exception:
-        return ""
+        return {}
+
+
+def _app_feed_album_id(series_id):
+    """App feed 聚合接口（无签名）：series_id -> album_id。"""
+    return _app_album_meta(series_id).get("album_id") or ""
 
 
 def _app_album_episodes(series_id, album_id):
@@ -4405,6 +4471,20 @@ def _app_video_detail(series_id):
         return {}
     except Exception:
         return {}
+
+
+def _app_video_vids_cached(series_id):
+    """取某季的数字 vid；慢接口结果缓存起来，后续详情不再等。"""
+    cid = str(series_id)
+    hit = _APP_VIDS_CACHE.get(cid)
+    if hit:
+        return hit
+    vd = _app_video_detail(cid)
+    vids = [str(e.get("vid")) for e in (vd.get("video_list") or [])
+            if isinstance(e, Mapping) and str(e.get("vid") or "").isdigit()]
+    if vids:
+        _APP_VIDS_CACHE[cid] = vids
+    return vids
 
 
 def _v5_model_from(data, video_id):
@@ -5010,6 +5090,11 @@ def _hg_prefetch(sids, limit=3):
                 if not sd:
                     continue
                 seasons = _hg_seasons(sid, sd)
+                # 后台顺手预热各季数字 vid，用户点详情时不必再等慢接口
+                for _no, _d in seasons:
+                    _cid = str(_d.get("series_id") or u"")
+                    if _cid.isdigit() and not _APP_VIDS_CACHE.get(_cid):
+                        _app_video_vids_cached(_cid)
                 _all = _hg_disk_load()
                 _pl = {"v": 3, "ts": time.time(), "self": _hg_slim(sd),
                        "seasons": [{"no": no, "sd": _hg_slim(d)} for no, d in seasons]}
@@ -5033,27 +5118,192 @@ def _hg_prefetch(sids, limit=3):
         pass
 
 
-def _hg_seasons(sid, sd, budget=9.0):
-    """真分季：基名搜索一页 + 缺失季定向探测；探测与拉详情同池并发，命中即收敛。"""
-    ck = u"season:" + str(sid)
+def _hg_dedup_seasons(seasons, sid, sd):
+    """防误判：分集内容与当前剧或已收季高度重叠的（同一部的重复条目）一律剔除。"""
+    def _vset(d):
+        return set(str(v) for v in (d.get("vid_list") or []))
+    _self_v = _vset(sd)
+    _uniq = []
+    for no, d in seasons:
+        if not d:
+            continue
+        v = _vset(d)
+        if not v:
+            continue
+        _is_self = (d is sd) or (str(d.get("series_id") or u"") == str(sid))
+        dup = False
+        if not _is_self and _self_v:
+            small = min(len(v), len(_self_v))
+            if small and len(v & _self_v) >= max(1, int(small * 0.5)):
+                dup = True
+        if not dup:
+            for _n2, _d2 in _uniq:
+                v2 = _vset(_d2)
+                small = min(len(v), len(v2)) if v2 else 0
+                if small and len(v & v2) >= max(1, int(small * 0.5)):
+                    dup = True
+                    break
+        if not dup:
+            _uniq.append((no, d))
+    return _uniq
+
+
+def _hg_seasons_fast(sid, sd, base, probe_to, order_hint, t_end):
+    """分季快路径：feed 批量验组 + 缺失季一次性并发探测 + 并行详情。
+
+    收齐（或确认单季）返回季列表；拿不到专辑归属、或明知多季却收不齐时
+    返回 None，调用方退回原来的逐步探测逻辑。
+    """
+    s0 = str(sid)
+    _nm0 = sd.get("series_name") or u""
+    _main_ref = _hg_main_style(_nm0)
+    # 1) 基名搜索一页：兄弟季基本都在前排
+    try:
+        cand = _hg_candidates(base, 1, min(t_end, time.time() + 6.0)) or []
+    except Exception:
+        cand = []
+    known = {}
+    extra = []
+    for csid, nm in cand:
+        if not csid.isdigit() or csid == s0:
+            continue
+        n = _hg_season_no(nm)
+        if not n and _main_ref and _hg_main_style(nm) == _main_ref:
+            n = 1
+        if n and n not in known:
+            known[n] = csid
+        elif not n:
+            extra.append(csid)
+    # 2) feed 批量验组：一次请求同时拿到全部候选的专辑归属、季序与总季数
+    ids = [s0] + [known[n] for n in sorted(known.keys())][:18] + extra[:2]
+    meta = _app_album_meta_batch(ids)
+    self_m = meta.get(s0) or {}
+    album = self_m.get("album_id") or ""
+    if not album:
+        return None
+    total = int(self_m.get("count") or 0) or int(probe_to or 0)
+    self_no = (int(order_hint) if order_hint else 0) \
+        or (int(self_m.get("order") or 0) if self_m.get("order") else 0) \
+        or _hg_season_no(_nm0) or 1
+    accepted = {self_no: s0}
+    for n, csid in known.items():
+        m = meta.get(csid) or {}
+        if m.get("album_id") == album and n not in accepted:
+            accepted[n] = csid
+    for csid in extra[:2]:
+        m = meta.get(csid) or {}
+        n = int(m.get("order") or 0)
+        if m.get("album_id") == album and n and n not in accepted:
+            accepted[n] = csid
+    # 3) 缺的季号一次性并发探测（每季一个关键词，全部并行，不再一轮 4 个）
+    if total <= 0:
+        rng = range(1, max(accepted.keys()) + 2)   # 总数未知时多探一个 max+1
+    else:
+        rng = range(1, total + 1)                  # 总数已知（App 专辑），不瞎探
+    kws = []
+    for n in rng:
+        if n in accepted:
+            continue
+        kw_list = _hg_probe_kws(base, n, _nm0)
+        if kw_list:
+            kws.append((n, kw_list[0]))
+        if len(kws) >= 12:
+            break
+    if kws and time.time() < t_end:
+        p_hits = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(kws))) as ex:
+            fs = {ex.submit(_hg_candidates, kw, 1, min(t_end, time.time() + 5.0)): n
+                  for n, kw in kws}
+            done, _nd = concurrent.futures.wait(
+                fs, timeout=max(1.0, min(t_end - time.time(), 6.0)))
+            for f in done:
+                n = fs[f]
+                try:
+                    rows = f.result(timeout=0.1) or []
+                except Exception:
+                    continue
+                for csid, nm in rows[:4]:
+                    if (csid != s0 and csid not in accepted.values()
+                            and csid not in p_hits.values() and _hg_season_no(nm) == n):
+                        p_hits[n] = csid
+                        break
+        if p_hits:
+            m2 = _app_album_meta_batch(list(p_hits.values()))
+            for n, csid in p_hits.items():
+                m = m2.get(csid) or {}
+                if m.get("album_id") == album and n not in accepted:
+                    accepted[n] = csid
+    # 4) 并行拉各季网页详情（拼线路要 vid_list 等字段，一次全并发）
+    need = [c for _n, c in sorted(accepted.items()) if c != s0]
+    details = {}
+    if need:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(need))) as ex:
+            fs = {ex.submit(_hg_sd, c): c for c in need}
+            done, _nd = concurrent.futures.wait(
+                fs, timeout=max(1.0, min(t_end - time.time() + 2.0, 8.0)))
+            for f in done:
+                try:
+                    d = f.result(timeout=0.1)
+                except Exception:
+                    continue
+                if d:
+                    details[fs[f]] = d
+    seasons = [(self_no, sd)]
+    for n, c in sorted(accepted.items()):
+        if c == s0:
+            continue
+        d = details.get(c)
+        if d:
+            seasons.append((n, d))
+    # 防误判：分集内容与当前剧或已收季高度重叠的（同一部的重复条目）一律剔除
+    seasons = _hg_dedup_seasons(seasons, sid, sd)
+    if not any((d is sd) or (str(d.get("series_id") or u"") == str(sid)) for _n, d in seasons):
+        seasons.insert(0, (0, sd))
+    if len(seasons) < 2:
+        if total >= 2 and len(accepted) >= 2:
+            return None   # 明知有多季却没收齐：交给慢路径再补一轮
+        return [(0, sd)]
+    seasons.sort(key=lambda t: (t[0] if t[0] else 1))
+    return seasons
+
+
+def _hg_seasons(sid, sd, budget=14.0, probe_to=0, order_hint=0):
+    """真分季：基名搜索 + feed 批量验组秒级收齐；拿不准再走逐步探测兜底。"""
+    ck = u"season:%s:%s" % (sid, int(probe_to or 0))
     hit = _HG_SEASON_CACHE.get(ck)
     if hit and time.time() - hit[0] < 900:
         return hit[1]
-    gid = _hg_group_id(sd)
-    if not gid:
-        return [(0, sd)]
     base = _hg_base_name(sd.get("series_name") or u"")
     if not base:
         return [(0, sd)]
-    t_end = time.time() + budget
+    _t0 = time.time()
+    # 快路径：专辑归属一次校验 + 缺失季一次性并发探测，通常两三秒收齐
+    try:
+        fast = _hg_seasons_fast(sid, sd, base, probe_to, order_hint,
+                                _t0 + min(9.0, max(budget, 20.0)
+                                          if int(probe_to or 0) > 1 else budget))
+    except Exception:
+        fast = None
+    if fast:
+        _HG_SEASON_CACHE[ck] = (time.time(), fast)
+        _trim_store(_HG_SEASON_CACHE, cap=256)
+        return fast
+    _fast_spent = time.time() - _t0
+    gid = _hg_group_id(sd)
+    if not gid:
+        return [(0, sd)]
+    if int(probe_to or 0) > 1:
+        budget = max(budget, 20.0)
+    t_end = time.time() + max(3.0, budget - _fast_spent)
     _nm0 = sd.get("series_name") or u""
     _bare = _hg_bare_style(_nm0)
     # 「反向拿捏2：副标题」这类写法的主标题；非空才值得多探一轮
     _main_ref = _hg_main_style(_nm0)
-    known = {(_hg_season_no(_nm0) or 1): str(sid)}
+    known = {(int(order_hint) if order_hint else (_hg_season_no(_nm0) or 1)): str(sid)}
     extra = []
     try:
-        for csid, nm in _hg_candidates(base, 1, time.time() + min(3.0, budget)):
+        for csid, nm in _hg_candidates(base, 2 if int(probe_to or 0) > 1 else 1,
+                                       time.time() + min(8.0, budget)):
             n = _hg_season_no(nm)
             # 同一主标题、没有季号的那一部就是第一部
             if not n and _main_ref and _hg_main_style(nm) == _main_ref:
@@ -5107,18 +5357,18 @@ def _hg_seasons(sid, sd, budget=9.0):
                     _ver.add(_hg_season_no(_d.get(u"series_name") or u""))
             if (len(probed) < 9 and time.time() < t_end
                     and (len(_ver) >= 2 or _hg_season_no(_nm0) > 0 or bool(_main_ref))):
-                mx = max(_ver) if _ver else 1
+                mx = max([x for x in _ver if x] + [int(probe_to or 0)] + [1])
                 for n in [x for x in range(1, mx + 2) if x not in _ver and x not in probed][:4]:
                     probed.add(n)
                     for _kw in _hg_probe_kws(base, n, _nm0):
                         pending[ex.submit(_hg_candidates, _kw, 1,
-                                          time.time() + 3)] = (u"probe", n)
+                                          time.time() + 5)] = (u"probe", n)
     # 收尾补漏：诱饵被剔除后总会留下空洞，按缺的季号再定向探一次（最多 2 个）
     _have = set()
     for _x, _d in found.items():
         if _d and (str(_x) == str(sid) or _hg_group_id(_d) == gid):
             _have.add(_hg_season_no(_d.get(u"series_name") or u""))
-    _mx = max(_have) if _have else 1
+    _mx = max([x for x in _have if x] + [int(probe_to or 0)] + [1])
     _need = [x for x in range(1, _mx + 1) if x not in _have][:2]
     if _need:
         # 两个缺号并发探，不再一个搜完再搜下一个
@@ -5126,7 +5376,7 @@ def _hg_seasons(sid, sd, budget=9.0):
         try:
             _kwjobs = [(kw, _n) for _n in _need for kw in _hg_probe_kws(base, _n, _nm0)]
             with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(_kwjobs))) as _ex:
-                _fs = {_ex.submit(_hg_candidates, kw, 1, time.time() + 3): _n
+                _fs = {_ex.submit(_hg_candidates, kw, 1, time.time() + 5): _n
                        for kw, _n in _kwjobs}
                 for _f in list(_fs):
                     try:
@@ -5164,32 +5414,12 @@ def _hg_seasons(sid, sd, budget=9.0):
             continue
         if x != str(sid) and _hg_group_id(d) != gid:
             continue
-        seasons.append((_hg_season_no(d.get(u"series_name") or u""), d))
+        no = _hg_season_no(d.get(u"series_name") or u"")
+        if str(d.get("series_id") or u"") == str(sid) and order_hint:
+            no = int(order_hint)
+        seasons.append((no, d))
     # 防误判：分集内容与当前剧或已收季高度重叠的（同一部的重复条目）一律剔除
-    def _vset(d):
-        return set(str(v) for v in (d.get("vid_list") or []))
-    _self_v = _vset(sd)
-    _uniq = []
-    for no, d in seasons:
-        v = _vset(d)
-        if not v:
-            continue
-        _is_self = (d is sd) or (str(d.get("series_id") or u"") == str(sid))
-        dup = False
-        if not _is_self and _self_v:
-            small = min(len(v), len(_self_v))
-            if small and len(v & _self_v) >= max(1, int(small * 0.5)):
-                dup = True
-        if not dup:
-            for _n2, _d2 in _uniq:
-                v2 = _vset(_d2)
-                small = min(len(v), len(v2)) if v2 else 0
-                if small and len(v & v2) >= max(1, int(small * 0.5)):
-                    dup = True
-                    break
-        if not dup:
-            _uniq.append((no, d))
-    seasons = _uniq
+    seasons = _hg_dedup_seasons(seasons, sid, sd)
     if len(seasons) < 2:
         # 凑不出第二部同组剧就保持单线路原样，绝不凭空造季
         _HG_SEASON_CACHE[ck] = (time.time(), [(0, sd)])
@@ -6330,20 +6560,34 @@ class Spider(_BaseSpider):
         # App 的完整分集 series_id，集数和播放都回到正常。
         app_vids = []
         app_detail = {}
+        album_meta = {}
         try:
             if str(sid).isdigit():
-                app_detail = _app_video_detail(sid)
+                # feed 专辑元信息与 App 详情并发拉：详情接口不再串行等两个慢请求
+                _meta_ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                _meta_fut = None
+                try:
+                    _meta_fut = _meta_ex.submit(_app_album_meta, sid)
+                    app_detail = _app_video_detail(sid)
+                finally:
+                    try:
+                        album_meta = (_meta_fut.result(timeout=6.0) if _meta_fut else {}) or {}
+                    except Exception:
+                        album_meta = {}
+                    _meta_ex.shutdown(wait=False)
                 for _e in app_detail.get("video_list") or []:
                     if isinstance(_e, Mapping):
                         _v = str(_e.get("vid") or "")
                         if _v.isdigit() and _v not in app_vids:
                             app_vids.append(_v)
                 if not app_vids:
-                    _aid = _app_feed_album_id(sid)
+                    _aid = album_meta.get("album_id") or ""
                     if _aid:
                         app_vids = _app_album_episodes(sid, _aid)
         except Exception:
             app_vids = []
+        season_hint = int(album_meta.get("count") or 0)
+        order_hint = int(album_meta.get("order") or 0)
         s = {}
         seasons = []
         # 磁盘缓存（6 小时）：同一部剧二次进入零请求
@@ -6362,10 +6606,17 @@ class Spider(_BaseSpider):
         except Exception:
             s = {}
             seasons = []
+        # App 专辑返回真实总季数：内存缓存里季数不够时按总数重新探测，
+        # 避免只给一季、还要用户自己一季季去搜。
+        if season_hint > len(seasons):
+            try:
+                seasons = _hg_seasons(sid, s or _hg_sd(sid), probe_to=season_hint, order_hint=order_hint)
+            except Exception:
+                pass
         if not s:
             s = _hg_sd(sid)
             try:
-                seasons = _hg_seasons(sid, s)
+                seasons = _hg_seasons(sid, s, probe_to=season_hint, order_hint=order_hint)
             except Exception:
                 seasons = [(0, s)]
             try:
@@ -6405,7 +6656,7 @@ class Spider(_BaseSpider):
         play_from = []
         play_url = []
         if len(seasons) > 1:
-            # 多季：一季一条线路，画质固定超清（1080），线路名「第一季 超清」
+            # 多季：一季一条线路，线路名直接叫「第一季 / 第二季」，画质走 1080 token
             used = set()
             # 季号 → 线路名：按季号排位命名，没季号的按它在序列里的位次补
             seq = sorted(seasons, key=lambda t: (t[0] if t[0] else 1))
@@ -6418,12 +6669,36 @@ class Spider(_BaseSpider):
                     return True
                 return str(d.get("series_id") or u"") == str(sid)
             ordered = [x for x in seq if _is_self(x[1])] + [x for x in seq if not _is_self(x[1])]
+            # 网页源给其它季的是 v1_ 加密 token，取流不认；并发换 App 的数字 vid
+            app_vids_by_sid = {}
+            need_ids = [str(d.get("series_id") or u"") for _no, d in ordered
+                        if str(d.get("series_id") or u"").isdigit()
+                        and not any(str(v).isdigit() for v in (d.get("vid_list") or []))]
+            if need_ids:
+                _ex = concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(need_ids)))
+                try:
+                    _futs = {_ex.submit(_app_video_vids_cached, cid): cid for cid in need_ids}
+                    # 详情接口必须快：慢季最多等 3 秒，没回来的后台继续抓并缓存，下次直接用
+                    _done, _not_done = concurrent.futures.wait(_futs, timeout=3.0)
+                    for _f in _done:
+                        try:
+                            app_vids_by_sid[_futs[_f]] = _f.result() or []
+                        except Exception:
+                            pass
+                    for _f in _not_done:
+                        _f.cancel()
+                except Exception:
+                    pass
+                finally:
+                    _ex.shutdown(wait=False)
             for no, d in ordered:
                 evids = [str(v) for v in (d.get("vid_list") or []) if str(v).isdigit()]
+                if not evids:
+                    evids = app_vids_by_sid.get(str(d.get("series_id") or u""), [])
                 if not evids or tuple(evids) in used:
                     continue
                 used.add(tuple(evids))
-                label = (label_of.get(id(d), u"红果") + u" 超清")
+                label = label_of.get(id(d), u"红果")
                 if label in play_from:
                     label = label + u"2"
                 eps = "#".join(
